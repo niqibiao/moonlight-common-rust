@@ -32,6 +32,7 @@ pub const DEFAULT_HTTP_PORT: u16 = 47989;
 pub const DEFAULT_HTTPS_PORT: u16 = 47984;
 
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HTTP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_HTTP_PAIR_TIMEOUT: Duration = Duration::from_secs(90);
 
 // TODO: move query related things into their own module, with default impls for &str and String

@@ -11,7 +11,8 @@ use moonlight_common_types::{
     encryption::{AesIv, AesKey, SunshineEncryption},
     error::Error,
     http::{
-        ClientInfo, DEFAULT_HTTP_PAIR_TIMEOUT, DEFAULT_HTTP_TIMEOUT, DEFAULT_UNIQUE_ID,
+        ClientInfo, DEFAULT_HTTP_LAUNCH_TIMEOUT, DEFAULT_HTTP_PAIR_TIMEOUT, DEFAULT_HTTP_TIMEOUT,
+        DEFAULT_UNIQUE_ID,
         app_list::{AppListEndpoint, AppListRequest},
         box_art::{AppBoxArtEndpoint, AppBoxArtRequest},
         cancel::{CancelEndpoint, CancelRequest},
@@ -384,7 +385,7 @@ impl MoonlightClient {
 
         let rtsp_session_url = if info.current_game == 0 {
             select! {
-                _ = sleep(DEFAULT_HTTP_TIMEOUT) => {
+                _ = sleep(DEFAULT_HTTP_LAUNCH_TIMEOUT) => {
                     return Err(Error::ConnectionTimeout);
                 }
                 result = request::make_request_response_text::<LaunchEndpoint>(self.crypto_provider, self.client_info()?, self.auth.as_ref(), &hostport, request) => {
@@ -395,7 +396,7 @@ impl MoonlightClient {
             }
         } else {
             select! {
-                _ = sleep(DEFAULT_HTTP_TIMEOUT) => {
+                _ = sleep(DEFAULT_HTTP_LAUNCH_TIMEOUT) => {
                     return Err(Error::ConnectionTimeout);
                 }
                 result = request::make_request_response_text::<ResumeEndpoint>(self.crypto_provider, self.client_info()?, self.auth.as_ref(), &hostport, request) => {

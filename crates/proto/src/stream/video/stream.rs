@@ -56,6 +56,7 @@ pub struct VideoStream {
     last_frame: Instant,
     current_frame: Option<FrameIndex>,
     frames_first_seen: HashMap<FrameIndex, Instant>,
+    last_idr_request: Option<Instant>,
     idr_deadline: Instant,
     events: VecDeque<VideoStreamEvent>,
 }
@@ -91,90 +92,127 @@ impl VideoStream {
             // the stream starts at frame index 1
             current_frame: None,
             last_frame: now,
+            last_idr_request: None,
             idr_deadline: now + IDR_REQUEST_TIMEOUT,
             events: Default::default(),
         }
     }
 
-    fn do_idr_request(&mut self) -> Result<(), Error> {
-        if self.last_now >= self.idr_deadline {
+    fn discard_frames_before(&mut self, current_frame: FrameIndex) {
+        self.frames_first_seen
+            .retain(|&frame_index, _| frame_index >= current_frame);
+
+        loop {
+            // TODO: maybe add a lower bound in the depayloader directly?
+            let mut old_frames: [FrameIndex; 200] = [FrameIndex(0); _];
+            let mut old_frames_len = 0;
+
+            for known_frame in self.depayloader.known_frames() {
+                if known_frame >= current_frame || old_frames_len >= old_frames.len() {
+                    break;
+                }
+
+                old_frames[old_frames_len] = known_frame;
+                old_frames_len += 1;
+            }
+
+            if old_frames_len == 0 {
+                break;
+            }
+
+            for old_frame in &old_frames[..old_frames_len] {
+                self.depayloader.discard_frame(*old_frame);
+            }
+        }
+    }
+
+    fn earliest_pending_frame_seen(&self, current_frame: FrameIndex) -> Option<Instant> {
+        self.depayloader
+            .known_frames()
+            .filter(|&frame_index| frame_index >= current_frame)
+            .filter_map(|frame_index| self.frames_first_seen.get(&frame_index).copied())
+            .min()
+    }
+
+    fn video_timeout(&self) -> Option<Instant> {
+        match self.current_frame {
+            Some(current_frame) => self
+                .earliest_pending_frame_seen(current_frame)
+                .map(|first_seen| first_seen + FULL_FRAME_RECEIVE_TIMEOUT),
+            None => Some(self.idr_deadline),
+        }
+    }
+
+    fn do_idr_request(&mut self) {
+        // unsync video stream
+        self.current_frame = None;
+
+        let next_allowed = self.last_idr_request.map(|last| last + IDR_REQUEST_TIMEOUT);
+
+        if next_allowed.is_none_or(|allowed| self.last_now >= allowed) {
+            self.last_idr_request = Some(self.last_now);
             // move idr deadline forward
             self.idr_deadline = self.last_now + IDR_REQUEST_TIMEOUT;
-
-            // unsync video stream
-            self.current_frame = None;
 
             info!(now = ?self.last_now, waiting_for_idr_since = ?self.idr_deadline, "requesting idr and unsyncing video stream");
 
             self.events.push_back(VideoStreamEvent::SignalIdr);
-        }
+        } else if let Some(allowed) = next_allowed {
+            self.idr_deadline = allowed;
 
-        Ok(())
+            debug!(now = ?self.last_now, next_idr_deadline = ?self.idr_deadline, "unsyncing video stream; delaying idr request due to throttle");
+        }
     }
 
     fn update(&mut self, now: Instant) -> Result<(), Error> {
-        let mut frame_to_return = None;
+        // Discard stale frames before recording first-seen timestamps so late
+        // duplicates never re-populate frames_first_seen or arm a timeout.
+        if let Some(current_frame) = self.current_frame {
+            self.discard_frames_before(current_frame);
+        }
 
         // Add the first seen numbers
         for frame_index in self.depayloader.known_frames() {
             self.frames_first_seen.entry(frame_index).or_insert(now);
         }
 
-        if let Some(current_frame) = self.current_frame {
-            // discard the old frame
-            {
-                // TODO: maybe add a lower bound in the depayloader directly?
-                let mut known_frames_len = 0;
-                let mut known_frames: [FrameIndex; 200] = [FrameIndex(0); _];
-                let mut known_frames_iter = self.depayloader.known_frames();
-                for known_frame in known_frames_iter.by_ref() {
-                    if known_frames.len() <= known_frames_len {
-                        break;
+        loop {
+            let mut frame_to_return = None;
+
+            if let Some(current_frame) = self.current_frame {
+                // If we're synced just use the current frame
+                if self.depayloader.is_frame_available(current_frame) {
+                    frame_to_return = Some(current_frame);
+                }
+            } else {
+                // Search for idrs, if we're waiting for one, or we're not in sync
+                for frame_index in self.depayloader.available_frames() {
+                    let frame = self
+                        .depayloader
+                        .frame_metadata(frame_index)
+                        .expect("the frame should have metadata at this point");
+
+                    if frame.frame_type == ServerFrameType::Idr {
+                        debug!(now = ?now, frame_metadata = ?frame, "received idr");
+
+                        frame_to_return = Some(frame.frame_index);
                     }
-
-                    known_frames[known_frames_len] = known_frame;
-                    known_frames_len += 1;
-                }
-                drop(known_frames_iter);
-
-                for known_frame in known_frames[0..known_frames_len].iter() {
-                    if *known_frame < current_frame {
-                        self.depayloader.discard_frame(*known_frame);
-                    }
                 }
             }
 
-            // If we're synced just use the current frame
-            if self.depayloader.is_frame_available(current_frame) {
-                frame_to_return = Some(current_frame);
-            }
-        } else {
-            // Search for idrs, if we're waiting for one, or we're not in sync
-            for frame_index in self.depayloader.available_frames() {
-                let frame = self
-                    .depayloader
-                    .frame_metadata(frame_index)
-                    .expect("the frame should have metadata at this point");
+            let Some(frame_index) = frame_to_return else {
+                break;
+            };
 
-                if frame.frame_type == ServerFrameType::Idr {
-                    debug!(now = ?now, frame_metadata = ?frame, "received idr");
-
-                    frame_to_return = Some(frame.frame_index);
-                }
-            }
-        }
-
-        // Look if the next frame is available
-        if let Some(frame_index) = frame_to_return {
             if self.first_frame.is_none() {
                 debug!(now = %now, "received first frame");
                 self.first_frame = Some(now);
             }
 
             self.last_frame = now;
-            self.idr_deadline = self.last_now + FULL_FRAME_RECEIVE_TIMEOUT;
 
-            self.current_frame = Some(FrameIndex(frame_index.0 + 1));
+            let next_frame = FrameIndex(frame_index.0 + 1);
+            self.current_frame = Some(next_frame);
 
             let frame = self
                 .depayloader
@@ -182,10 +220,14 @@ impl VideoStream {
                 .expect("VideoStream::update, take_frame");
             self.events.push_back(VideoStreamEvent::OnFrame(frame));
 
-            return Ok(());
+            self.discard_frames_before(next_frame);
         }
 
-        self.do_idr_request()?;
+        if let Some(deadline) = self.video_timeout()
+            && now >= deadline
+        {
+            self.do_idr_request();
+        }
 
         Ok(())
     }
@@ -223,7 +265,7 @@ impl UdpStream for VideoStream {
     }
 
     fn poll_timeout(&self) -> Option<Instant> {
-        soonest(self.idr_deadline, self.ping_sender.poll_timeout())
+        soonest(self.video_timeout(), self.ping_sender.poll_timeout())
     }
 
     fn poll_event(&mut self) -> Option<Self::Event> {
