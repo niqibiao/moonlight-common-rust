@@ -119,7 +119,7 @@ impl EncryptedControlHeader {
 
 /// References:
 /// - <https://github.com/moonlight-stream/moonlight-common-c/blob/7b026e77be62175104640e7e722b758df6d3d0d7/src/Limelight-internal.h#L56-L66>
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnetChannel(pub u8);
 
 impl EnetChannel {
@@ -1150,10 +1150,12 @@ impl ControlPacket {
                 }
                 ControlPacket::PeriodicPing => (EnetChannel::CHANNEL_GENERIC, PacketKind::Reliable),
                 ControlPacket::MouseMoveRelative { .. } => {
-                    (EnetChannel::CHANNEL_MOUSE, PacketKind::Reliable)
+                    // Use unreliable sequenced to avoid head-of-line blocking and drop stale updates
+                    (EnetChannel::CHANNEL_MOUSE, PacketKind::Sequenced)
                 }
                 ControlPacket::MouseMoveAbsolute { .. } => {
-                    (EnetChannel::CHANNEL_MOUSE, PacketKind::Reliable)
+                    // Use unreliable sequenced to avoid head-of-line blocking and drop stale coordinates
+                    (EnetChannel::CHANNEL_MOUSE, PacketKind::Sequenced)
                 }
                 ControlPacket::MouseButton { .. } => {
                     (EnetChannel::CHANNEL_MOUSE, PacketKind::Reliable)

@@ -260,14 +260,25 @@ impl MoonlightStream {
     }
 
     pub fn send_input(&mut self, input: ClientInputEvent) -> Result<(), Error> {
-        self.control_stream.stream_mut().batch_input(input)
+        let now = self.control_stream.now();
+        self.control_stream
+            .stream_mut()
+            .batch_input_at(now, input)?;
+        self.control_stream.try_flush_outbound()?;
+        Ok(())
     }
     pub fn send_raw(&mut self, packet: ControlPacket) -> Result<(), Error> {
-        self.control_stream.stream_mut().send_raw(packet)
+        let now = self.control_stream.now();
+        self.control_stream.stream_mut().send_raw_at(now, packet)?;
+        self.control_stream.try_flush_outbound()?;
+        Ok(())
     }
 
     pub fn disconnect(&mut self) -> Result<(), Error> {
-        self.control_stream.stream_mut().disconnect(0)
+        let now = self.control_stream.now();
+        self.control_stream.stream_mut().disconnect_at(now, 0)?;
+        self.control_stream.try_flush_outbound()?;
+        Ok(())
     }
 
     pub fn send_microphone_opus_data(&mut self, timestamp: Duration, frame: &[u8]) -> bool {
@@ -288,9 +299,10 @@ impl MoonlightStream {
 
     pub async fn drive(&mut self) -> Result<MoonlightStreamEvent, Error> {
         select! {
+            biased;
+            result = self.control_stream.drive() => result.map(MoonlightStreamEvent::from),
             result = self.audio_stream.drive() => result.map(MoonlightStreamEvent::from),
             result = self.video_stream.drive() => result.map(MoonlightStreamEvent::from),
-            result = self.control_stream.drive() => result.map(MoonlightStreamEvent::from),
             _ = async {
                 if let Some(stream) = self.foundation_mic_stream.as_mut() {
                     stream.drive().await

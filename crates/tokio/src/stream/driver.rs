@@ -74,6 +74,42 @@ where
         .instrument(debug_span!("{}", span_name))
     }
 
+    pub fn now(&self) -> SansInstant {
+        SansInstant::from_std(self.base_time.into_std())
+    }
+
+    pub fn try_flush_outbound(&mut self) -> Result<usize, Error> {
+        let mut sent = 0;
+
+        loop {
+            if self.transmit.is_none()
+                && let Some(new_transmit) = self.inner.poll_transmit()
+            {
+                self.transmit = Some(new_transmit);
+            }
+
+            let Some(transmit) = self.transmit.as_ref() else {
+                break;
+            };
+
+            match self
+                .socket
+                .try_send_to(&transmit.data, transmit.destination)
+            {
+                Ok(_) => {
+                    self.transmit = None;
+                    sent += 1;
+                }
+                Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock) => {
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        Ok(sent)
+    }
+
     pub fn stream(&self) -> &Stream {
         &self.inner
     }

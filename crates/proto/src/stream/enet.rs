@@ -165,6 +165,10 @@ impl EnetHost {
         self.service();
     }
 
+    pub fn update_time(&mut self, now: Instant) {
+        self.set_last_now(now);
+    }
+
     /// Must be called after each modification to update all state
     pub fn service(&mut self) {
         // The error is infallible and cannot be constructed
@@ -216,7 +220,9 @@ impl EnetHost {
         #[allow(clippy::unwrap_used)]
         let mut last_now = self.last_now.lock().unwrap();
 
-        *last_now = now;
+        if now > *last_now {
+            *last_now = now;
+        }
     }
     fn last_now(&self) -> Instant {
         // This is allowed because we:

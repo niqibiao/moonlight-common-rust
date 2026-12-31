@@ -234,6 +234,22 @@ impl ControlHost {
         Ok(())
     }
 
+    pub fn update_time(&mut self, now: Instant) {
+        self.host.update_time(now);
+    }
+
+    pub fn send_at(
+        &mut self,
+        now: Instant,
+        id: ControlPeerId,
+        channel_id: EnetChannel,
+        kind: PacketKind,
+        packet: ControlPacket,
+    ) -> Result<(), Error> {
+        self.host.update_time(now);
+        self.send(id, channel_id, kind, packet)
+    }
+
     #[instrument(level = Level::TRACE, skip(self))]
     pub fn send(
         &mut self,
@@ -318,6 +334,7 @@ impl ControlHost {
             .map_err(|err| from_peer_err(err, channel_id))?;
 
         self.host.service();
+        self.handle_events()?;
 
         Ok(())
     }

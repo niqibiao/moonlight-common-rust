@@ -1,7 +1,20 @@
 use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
-use moonlight_common_proto::stream::runtime::{Receive, Transmit, UdpStream};
-use moonlight_common_types::{Instant as SansInstant, error::Error};
+use moonlight_common_proto::stream::{
+    control::{
+        peer::{
+            ControlHost, ControlHostConfig, ControlHostEvent, ControlPeerConfig, ControlPeerRole,
+        },
+        stream::{ControlStream, ControlStreamConfig, ControlStreamEvent},
+    },
+    runtime::{Receive, Transmit, UdpStream},
+};
+use moonlight_common_types::{
+    Instant as SansInstant,
+    control::packet::{ControlPacket, ControlPacketConfig, EnetChannel},
+    error::Error,
+    server::ServerVersion,
+};
 use tokio::{
     net::UdpSocket,
     select, spawn,
@@ -242,4 +255,165 @@ async fn deliver_events_before_error() {
             .is_err(),
         "stream failure expected"
     );
+}
+
+#[tokio::test]
+async fn try_flush_outbound_sends_immediately_without_drive() {
+    let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let version = ServerVersion::new(7, 1, 431, -1);
+
+    let base_time = Instant::now();
+    let client = ControlStream::new_unencrypted(
+        SansInstant::ZERO,
+        ControlStreamConfig {
+            server_version: version,
+            addr: server_addr,
+            sunshine_connect_data: None,
+            encryption: None,
+            apollo_permissions: None,
+        },
+    )
+    .unwrap();
+    let mut server = ControlHost::new_unencrypted(
+        SansInstant::ZERO,
+        ControlHostConfig {
+            peer_count: 1,
+            peer_channel_count: EnetChannel::CHANNEL_COUNT,
+        },
+    )
+    .unwrap();
+
+    let mut driver = StreamDriver::new("control", base_time, client)
+        .await
+        .unwrap();
+    let client_addr = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        driver.socket.local_addr().unwrap().port(),
+    );
+
+    // Complete ENet handshake over 127.0.0.1 without calling driver.drive().
+    let mut connected = false;
+    let mut server_configured = false;
+    let mut buf = [0u8; 2048];
+
+    for _ in 0..100 {
+        driver.try_flush_outbound().unwrap();
+        while let Some(tx) = server.poll_transmit() {
+            server_socket.send_to(&tx.data, client_addr).await.unwrap();
+        }
+
+        while let Ok((len, src)) = server_socket.try_recv_from(&mut buf) {
+            server
+                .handle_receive(
+                    driver.now(),
+                    Receive {
+                        source: src,
+                        data: &buf[..len],
+                    },
+                )
+                .unwrap();
+        }
+        while let Some(event) = server.poll_event() {
+            if let ControlHostEvent::Connected { id, .. } = event {
+                server
+                    .configure_peer(
+                        id,
+                        ControlPeerConfig {
+                            role: ControlPeerRole::Server,
+                            encryption: None,
+                            packets: ControlPacketConfig::new(version, false).unwrap(),
+                        },
+                    )
+                    .unwrap();
+                server_configured = true;
+            }
+        }
+
+        while let Ok((len, src)) = driver.socket.try_recv_from(&mut buf) {
+            let now = driver.now();
+            driver
+                .stream_mut()
+                .handle_receive(
+                    now,
+                    Receive {
+                        source: src,
+                        data: &buf[..len],
+                    },
+                )
+                .unwrap();
+        }
+        while let Some(event) = driver.stream_mut().poll_event() {
+            if matches!(event, ControlStreamEvent::Connect) {
+                connected = true;
+            }
+        }
+
+        if connected && server_configured {
+            break;
+        }
+
+        sleep(Duration::from_millis(5)).await;
+        let now = driver.now();
+        driver.stream_mut().handle_timeout(now).unwrap();
+        server.handle_timeout(now).unwrap();
+    }
+    assert!(connected && server_configured, "loopback handshake failed");
+
+    // Flush any handshake ACK and drain stale packets before asserting immediate send.
+    driver.try_flush_outbound().unwrap();
+    while let Ok((len, src)) = server_socket.try_recv_from(&mut buf) {
+        server
+            .handle_receive(
+                driver.now(),
+                Receive {
+                    source: src,
+                    data: &buf[..len],
+                },
+            )
+            .unwrap();
+    }
+    while server.poll_event().is_some() {}
+
+    // Send a raw control packet and flush immediately WITHOUT calling driver.drive().
+    let now = driver.now();
+    driver
+        .stream_mut()
+        .send_raw_at(now, ControlPacket::RequestIdr)
+        .unwrap();
+    let sent = driver.try_flush_outbound().unwrap();
+    assert!(sent >= 1, "expected try_flush_outbound to send immediately");
+    assert!(driver.transmit.is_none());
+    assert!(driver.stream_mut().poll_transmit().is_none());
+
+    let (len, src) = timeout(
+        Duration::from_millis(200),
+        server_socket.recv_from(&mut buf),
+    )
+    .await
+    .expect("server must receive packet immediately without driver.drive()")
+    .unwrap();
+    server
+        .handle_receive(
+            driver.now(),
+            Receive {
+                source: src,
+                data: &buf[..len],
+            },
+        )
+        .unwrap();
+
+    let mut received_idr = false;
+    while let Some(event) = server.poll_event() {
+        if matches!(
+            event,
+            ControlHostEvent::Receive {
+                packet: ControlPacket::RequestIdr,
+                ..
+            }
+        ) {
+            received_idr = true;
+        }
+    }
+    assert!(received_idr, "server must decode ControlPacket::RequestIdr");
 }

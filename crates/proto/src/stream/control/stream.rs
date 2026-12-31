@@ -155,6 +155,13 @@ impl ControlStream {
             .ok_or(PacketSendError::PeerNotConnected.into())
     }
 
+    pub fn update_time(&mut self, now: Instant) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        self.host.update_time(self.last_now);
+    }
+
     /// This will intelligently batch or instantly send the input based on if it makes sense to do so.
     pub fn batch_input(&mut self, input: ClientInputEvent) -> Result<(), Error> {
         trace!(input = ?input, "batching input for control stream");
@@ -165,6 +172,14 @@ impl ControlStream {
             self.send_raw(packet)?;
         }
 
+        Ok(())
+    }
+
+    /// Refreshes the monotonic clock before batching and flushing due inputs.
+    pub fn batch_input_at(&mut self, now: Instant, input: ClientInputEvent) -> Result<(), Error> {
+        self.update_time(now);
+        self.batch_input(input)?;
+        self.do_batching()?;
         Ok(())
     }
 
@@ -179,6 +194,12 @@ impl ControlStream {
         }
 
         Ok(())
+    }
+
+    /// Refreshes the monotonic clock before sending all batched inputs now.
+    pub fn send_batched_inputs_at(&mut self, now: Instant) -> Result<(), Error> {
+        self.update_time(now);
+        self.send_batched_inputs_now()
     }
 
     fn check_input_supported(&self, input: &ClientInputEvent) -> Result<(), PacketSendError> {
@@ -235,12 +256,25 @@ impl ControlStream {
 
         Ok(())
     }
+
+    /// Refreshes the monotonic clock before disconnecting.
+    pub fn disconnect_at(&mut self, now: Instant, disconnect_data: u32) -> Result<(), Error> {
+        self.update_time(now);
+        self.disconnect(disconnect_data)
+    }
+
     pub fn can_discard(&mut self) -> bool {
         self.events.is_empty() && self.host.can_discard()
     }
 
     pub fn send_raw(&mut self, packet: ControlPacket) -> Result<(), Error> {
         self.send_inner(packet, false)
+    }
+
+    /// Refreshes the monotonic clock before sending a raw control packet.
+    pub fn send_raw_at(&mut self, now: Instant, packet: ControlPacket) -> Result<(), Error> {
+        self.update_time(now);
+        self.send_raw(packet)
     }
     pub(crate) fn send_inner(
         &mut self,
@@ -308,7 +342,9 @@ impl ControlStream {
     }
 
     fn do_update(&mut self, now: Instant) -> Result<(), Error> {
-        self.last_now = now;
+        if now > self.last_now {
+            self.last_now = now;
+        }
 
         if self.peer_connected {
             debug_assert_eq!(self.buffered_packets.len(), 0);

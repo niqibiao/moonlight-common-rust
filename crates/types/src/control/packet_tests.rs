@@ -5,8 +5,9 @@ use crate::{
         MouseButtonAction, PenButtons, ToolType, TouchEventType,
         packet::{
             ControlPacket, ControlPacketConfig, ENCRYPTED_CONTROL_PACKET_AES_GCM_TAG_LENGTH,
-            ENCRYPTED_CONTROL_PACKET_TYPE, EncryptedControlHeader, MC_HEADER_B, MC_MID_B,
-            MC_TAIL_A, MC_TAIL_B, PacketDirection, RawControlPacketType, TerminationReason,
+            ENCRYPTED_CONTROL_PACKET_TYPE, EncryptedControlHeader, EnetChannel, MC_HEADER_B,
+            MC_MID_B, MC_TAIL_A, MC_TAIL_B, PacketDirection, PacketKind, RawControlPacketType,
+            TerminationReason,
         },
     },
     server::ServerVersion,
@@ -920,4 +921,78 @@ fn web_state() {
             0, 0, 128,
         ],
     );
+}
+
+#[test]
+fn sunshine_mouse_and_input_packet_channels_and_kinds() {
+    let sunshine = ServerVersion::new(7, 1, 431, -1);
+    let gfe = ServerVersion::new(7, 1, 431, 0);
+
+    let mouse_move_rel = ControlPacket::MouseMoveRelative {
+        delta_x: 10,
+        delta_y: -5,
+    };
+    let mouse_move_abs = ControlPacket::MouseMoveAbsolute {
+        x: 100,
+        y: 200,
+        unused: 0,
+        reference_width: 1920,
+        reference_height: 1080,
+    };
+    let mouse_button = ControlPacket::MouseButton {
+        action: MouseButtonAction::Press,
+        button: MouseButton::Left,
+    };
+    let mouse_scroll = ControlPacket::MouseScroll {
+        scroll_amount_1: 120,
+        scroll_amount_2: 120,
+        zero: 0,
+    };
+    let mouse_hscroll = ControlPacket::MouseHorizontalScroll { scroll_amount: 120 };
+    let keyboard = ControlPacket::Keyboard {
+        action: KeyAction::Down,
+        flags: KeyFlags::empty(),
+        key_code: KeyCode(0x41),
+        modifiers: KeyModifiers::empty(),
+        zero: 0,
+    };
+
+    assert_eq!(
+        mouse_move_rel.channel(sunshine),
+        (EnetChannel::CHANNEL_MOUSE, PacketKind::Sequenced)
+    );
+    assert_eq!(
+        mouse_move_abs.channel(sunshine),
+        (EnetChannel::CHANNEL_MOUSE, PacketKind::Sequenced)
+    );
+    assert_eq!(
+        mouse_button.channel(sunshine),
+        (EnetChannel::CHANNEL_MOUSE, PacketKind::Reliable)
+    );
+    assert_eq!(
+        mouse_scroll.channel(sunshine),
+        (EnetChannel::CHANNEL_MOUSE, PacketKind::Reliable)
+    );
+    assert_eq!(
+        mouse_hscroll.channel(sunshine),
+        (EnetChannel::CHANNEL_MOUSE, PacketKind::Reliable)
+    );
+    assert_eq!(
+        keyboard.channel(sunshine),
+        (EnetChannel::CHANNEL_KEYBOARD, PacketKind::Reliable)
+    );
+
+    for packet in [
+        mouse_move_rel,
+        mouse_move_abs,
+        mouse_button,
+        mouse_scroll,
+        mouse_hscroll,
+        keyboard,
+    ] {
+        assert_eq!(
+            packet.channel(gfe),
+            (EnetChannel::CHANNEL_GENERIC, PacketKind::Reliable)
+        );
+    }
 }
